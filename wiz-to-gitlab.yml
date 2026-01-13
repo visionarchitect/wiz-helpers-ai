@@ -1,0 +1,72 @@
+stages:
+  - test
+
+.wiz_base: &wiz_base
+  image: alpine:latest
+  before_script:
+    # 1. Install dependencies (curl + jq)
+    - apk add --no-cache curl jq
+    # 2. Install Wiz CLI
+    - curl -o wizcli https://downloads.wiz.io/wizcli/latest/wizcli-linux-amd64 && chmod +x wizcli
+    # 3. Authenticate
+    - ./wizcli auth --id "$WIZ_CLIENT_ID" --secret "$WIZ_CLIENT_SECRET"
+
+# --- 1. SAST (IaC & Secrets) ---
+# Uses native SARIF output. GitLab ingests this directly.
+wiz-sast-scan:
+  extends: .wiz_base
+  stage: test
+  script:
+    - ./wizcli iac scan --path . --format sarif --output gl-sast-report.json || true
+  artifacts:
+    reports:
+      sast: gl-sast-report.json
+    when: always
+
+# --- 2. SCA (Library/Dependency Vulnerabilities) ---
+# Uses 'dir scan'. Transforms JSON -> GitLab Dependency Report.
+wiz-sca-scan:
+  extends: .wiz_base
+  stage: test
+  script:
+    # Run scan, output generic JSON
+    - ./wizcli dir scan --path . --format json --output wiz_sca.json || true
+    
+    # Convert to GitLab Dependency Scanning Report
+    - |
+      jq -n --slurpfile wiz wiz_sca.json '
+      {
+        "version": "15.0.0",
+        "vulnerabilities": [
+          ($wiz[0].result.issues[]? | select(.type == "THIRDPARTY_VULNERABILITY" or .type == "VULNERABILITY") | {
+            "id": .id,
+            "category": "dependency_scanning",
+            "name": .name,
+            "message": .name,
+            "description": (.description // "No description"),
+            "severity": (
+              if .severity == "CRITICAL" then "Critical"
+              elif .severity == "HIGH" then "High"
+              elif .severity == "MEDIUM" then "Medium"
+              elif .severity == "LOW" then "Low"
+              else "Info" end
+            ),
+            "scanner": { "id": "wiz_cli", "name": "Wiz CLI" },
+            "location": {
+              "file": (.location.path // "unknown"),
+              "dependency": {
+                "package": { "name": (.name | split("-")[0]) },
+                "version": (.version // "unknown")
+              }
+            },
+            "identifiers": [
+              { "type": "wiz_id", "name": .id, "value": .id },
+              { "type": "cve", "name": .name, "value": .name }
+            ]
+          })
+        ]
+      }' > gl-dependency-scanning-report.json
+  artifacts:
+    reports:
+      dependency_scanning: gl-dependency-scanning-report.json
+    when: always
